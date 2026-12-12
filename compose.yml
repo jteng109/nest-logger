@@ -19,16 +19,20 @@ services:
     restart: unless-stopped
     depends_on:
       - mochi-mqtt
-    devices:
-      - /dev/ttyUSB0:/dev/ttyUSB0     # Zigbee coordinator (zstack)
-    ports:
-      - "8082:8080"
+    # Zigbee coordinator (zstack). Live /dev instead of devices: so the container still starts when the stick
+    # is unplugged; zigbee2mqtt then exits and Docker retries (backing off to once a minute) until it is back.
+    # The cgroup rule only allows USB-serial devices (ttyUSB, major 188) to be opened.
     volumes:
       - ./data/zigbee2mqtt:/app/data  # configuration.yaml (network key!), coordinator backup, device db
+      - /dev:/dev
+    device_cgroup_rules:
+      - "c 188:* rmw"
+    ports:
+      - "8082:8080"
     environment:
       - TZ=America/Vancouver
       - ZIGBEE2MQTT_CONFIG_MQTT_SERVER=mqtt://mochi-mqtt:1883
-      - ZIGBEE2MQTT_CONFIG_SERIAL_PORT=/dev/ttyUSB0
+      - ZIGBEE2MQTT_CONFIG_SERIAL_PORT=/dev/serial/by-id/usb-ITead_Sonoff_Zigbee_3.0_USB_Dongle_Plus_08692bc5afa4ed118068efa32981d5c7-if00-port0
     networks:
       - caddy_network
       - default

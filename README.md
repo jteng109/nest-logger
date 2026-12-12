@@ -5,7 +5,7 @@ Home climate stack: logs a Google Nest thermostat (Google SDM API) and Zigbee ro
 
 | Service | What it does |
 |---|---|
-| `zigbee2mqtt` | Zigbee coordinator on `/dev/ttyUSB0` → MQTT. UI on `zigbee2mqtt:8080` (caddy_network, host port 8082) → https://zigbee.tengs.ca |
+| `zigbee2mqtt` | Zigbee coordinator (Sonoff dongle, by its `/dev/serial/by-id/…` name; restarts by itself within about a minute after the stick is replugged) → MQTT. UI on `zigbee2mqtt:8080` (caddy_network, host port 8082) → https://zigbee.tengs.ca |
 | `mochi-mqtt` | MQTT broker (host port 1883, no auth — LAN only) |
 | `nest-logger` | Nest Pub/Sub events in real time + a poll every 30 min, every Zigbee2MQTT device message, and outdoor temperature from Environment Canada (virtual sensor `outdoor`) → `data/nest.db` |
 | `nest-web` | Chart page + JSON API + fan timer on `nest-web:8087` (caddy_network) → https://nest.tengs.ca (LAN only) |
