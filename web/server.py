@@ -93,7 +93,7 @@ def zigbee(hours):
                                AND temperature IS NOT NULL ORDER BY ts""", (dev_id, since)).fetchall()
             series = ([[to_ms(since), before[1], before[2]]] if before else []) + \
                      [[to_ms(t), te, hu] for t, te, hu in pts]
-            out.append({"id": dev_id, "name": name,
+            out.append({"id": dev_id, "name": name, "outdoor": dev_id == nest_logger.OUTDOOR_ID,
                         "last": {"t": to_ms(ts), "temp": temp, "hum": hum, "battery": batt},
                         "points": series})
     return sorted(out, key=lambda d: d["name"].lower())

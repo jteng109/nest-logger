@@ -225,6 +225,13 @@ function heatingIntervals(rows, now) {
   return out;
 }
 
+// Break a line where readings are more than maxGap apart (e.g. outdoor history not published yet) instead of drawing across.
+function withGaps(pts, maxGap) {
+  const out = [];
+  pts.forEach((p, i) => { if (i && p.x - pts[i - 1].x > maxGap) out.push({ x: pts[i - 1].x + 1, y: null }); out.push(p); });
+  return out;
+}
+
 // Value in effect at time t for a step-after series (last point at or before t).
 function valueAt(pts, t) {
   let lo = 0, hi = pts.length - 1, v = null;
@@ -268,6 +275,10 @@ function makeChart(canvasId, tipId, datasets, { min, max, unit, digits, bands, f
              grid: { color: css("--grid"), drawTicks: false }, border: { color: css("--axis") } },
         y: { ticks: { color: css("--muted"), callback: v => `${v}${unit}`, maxTicksLimit: 6 },
              grid: { color: css("--grid"), drawTicks: false }, border: { display: false }, grace: "6%" },
+        // Right-hand axis for series on a different scale (outdoor temperature), shown only when one is visible.
+        y2: { display: datasets.some(d => d.yAxisID === "y2" && !d.hidden), position: "right",
+              ticks: { color: css("--muted"), callback: v => `${v}${unit}`, maxTicksLimit: 6 },
+              grid: { drawOnChartArea: false, drawTicks: false }, border: { display: false }, grace: "6%" },
       },
       plugins: { legend: { display: false }, tooltip: { enabled: false }, bands: { intervals: bands || [] } },
     },
@@ -327,8 +338,9 @@ function render() {
   document.querySelectorAll(".card:not(.fan)").forEach(c => c.hidden = !anyData);
   if (!anyData) return;
 
-  const slots = colorSlots(["nest", ...zig.map(z => z.name)]);
-  const color = n => css(`--s${slots[n] || 8}`);
+  const rooms = zig.filter(z => !z.outdoor), outdoor = zig.filter(z => z.outdoor);
+  const slots = colorSlots(["nest", ...rooms.map(z => z.name)]);  // outdoor stays out so room colours don't shift
+  const color = n => outdoor.some(z => z.name === n) ? css("--muted") : css(`--s${slots[n] || 8}`);
   const held = pts => pts.length ? [...pts, { x: now, y: pts[pts.length - 1].y }] : pts;  // hold last value to "now"
   const line = (key, label, pts, col, extra = {}) => ({ key, label, data: held(pts), borderColor: col, backgroundColor: col,
     borderWidth: 2, pointRadius: 0, stepped: "after", spanGaps: true, hidden: hidden.has(key), ...extra });
@@ -336,11 +348,13 @@ function render() {
   const nestName = "Nest (active sensor)";
 
   // Temperature: Nest active sensor, each room, and the setpoint as a neutral dashed reference.
-  const NEST = "Nest", ZIG = "Zigbee sensors";
+  const NEST = "Nest", ZIG = "Zigbee sensors", OUT = "Outdoor (right axis)";
   const tSets = [
     line("nest", nestName, rows.filter(r => r.temp != null).map(r => ({ x: r.t, y: r.temp })), color("nest"), { borderWidth: 3.5, group: NEST }),
     line("setpoint", "Set to", rows.filter(r => r.heat != null && r.mode !== "OFF").map(r => ({ x: r.t, y: r.heat })), css("--ink-2"), { borderDash: [6, 4], borderWidth: 1.5, group: NEST }),
-    ...zig.map(z => line(`z:${z.id}`, `${z.name} (Z)`, z.points.filter(p => p[1] != null).map(p => ({ x: p[0], y: p[1] })), color(z.name), { group: ZIG })),
+    ...rooms.map(z => line(`z:${z.id}`, `${z.name} (Z)`, z.points.filter(p => p[1] != null).map(p => ({ x: p[0], y: p[1] })), color(z.name), { group: ZIG })),
+    // Outdoor is hourly: drawn as a smooth line on its own axis so it doesn't flatten the indoor range.
+    ...outdoor.map(z => line(`z:${z.id}`, z.name, withGaps(z.points.filter(p => p[1] != null).map(p => ({ x: p[0], y: p[1] })), 2 * HOUR), color(z.name), { group: OUT, yAxisID: "y2", stepped: false, spanGaps: false, borderWidth: 1.5 })),
   ];
   legend("leg-temp", tSets, { [NEST]: `<span class="static"><i class="sw-wash"></i>Heating</span>` });
   charts.temp = makeChart("c-temp", "tip-temp", tSets, { min, max, unit: "°", digits: 1, bands,
@@ -348,7 +362,7 @@ function render() {
 
   const hSets = [
     line("nest-hum", "Thermostat (hallway)", rows.filter(r => r.hum != null).map(r => ({ x: r.t, y: r.hum })), color("nest"), { borderWidth: 3.5, group: NEST }),
-    ...zig.map(z => line(`z:${z.id}`, `${z.name} (Z)`, z.points.filter(p => p[2] != null).map(p => ({ x: p[0], y: p[2] })), color(z.name), { group: ZIG })),
+    ...rooms.map(z => line(`z:${z.id}`, `${z.name} (Z)`, z.points.filter(p => p[2] != null).map(p => ({ x: p[0], y: p[2] })), color(z.name), { group: ZIG })),
   ].filter(d => d.data.length);
   legend("leg-hum", hSets);
   charts.hum = makeChart("c-hum", "tip-hum", hSets, { min, max, unit: "%", digits: 0, bands });
@@ -375,8 +389,9 @@ function render() {
   }
 
   // Room tiles
-  $("rooms").innerHTML = zig.length ? zig.map(z => {
-    const age = now - z.last.t, stale = age > 2 * HOUR;
+  // Outdoor first (hourly observations, so it's only stale after 3 h), then the rooms.
+  $("rooms").innerHTML = rooms.length || outdoor.length ? [...outdoor, ...rooms].map(z => {
+    const age = now - z.last.t, stale = age > (z.outdoor ? 3 : 2) * HOUR;
     return `<div class="tile"><div class="label"><i class="dot" style="background:${color(z.name)}"></i>${esc(z.name)}</div>
       <div class="value">${num(z.last.temp)}°</div>
       <div class="sub${stale ? " stale" : ""}">${num(z.last.hum, 0)}% · ${stale ? "no update for " : ""}${ago(age)}${z.last.battery != null && z.last.battery < 20 ? " · battery " + z.last.battery + "%" : ""}</div></div>`;

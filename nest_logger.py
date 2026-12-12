@@ -16,14 +16,22 @@ Setup (once):
     python nest_logger.py devices   # sanity check: dump current device state
     python nest_logger.py run       # events + poll (default every 30 min when events are on, 5 min otherwise)
     python nest_logger.py import-zigbee DIR   # one-off: load zigbee2mqtt JSONL history (DIR/<device>/*.jsonl)
+    python nest_logger.py import-outdoor 2026-04-01 [2026-12-01]   # backfill outdoor hourly history (UTC dates)
 
     # Zigbee room sensors (optional): set MQTT_HOST and `run` also records zigbee2mqtt messages.
     export MQTT_HOST="mochi-mqtt"   # MQTT_PORT (1883), MQTT_TOPIC (zigbee2mqtt/#), MQTT_USER/MQTT_PASSWORD if needed
 
+    # Outdoor temperature (optional): Environment Canada, no key. `run` stores it as a virtual sensor
+    # (device_id 'outdoor' in the zigbee table): live conditions every 15 min, hourly history refilled daily.
+    export OUTDOOR_CITYPAGE="bc-74"        # city page id (bc-74 = Vancouver; list: api.weather.gc.ca, citypageweather-realtime)
+    export OUTDOOR_CLIMATE_ID="1108395"    # climate station for hourly history (1108395 = Vancouver Int'l A)
+    export OUTDOOR_NAME="Outdoor (YVR)"
+
 Tables in nest.db:
     readings — one full snapshot per poll or per event (source = 'poll' | 'event')
     events   — every raw Pub/Sub message, for anything you want to dig into later
-    zigbee   — one row per zigbee2mqtt device message (temperature, humidity, battery, raw payload)
+    zigbee   — one row per zigbee2mqtt device message (temperature, humidity, battery, raw payload),
+               plus the outdoor virtual sensor (device_id 'outdoor', one row per hourly observation)
 
 All timestamps are UTC, formatted like 2026-11-17T10:42:56.123+00:00 so they sort correctly as text.
 
@@ -38,7 +46,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
@@ -57,6 +65,13 @@ MQTT_HOST = os.environ.get("MQTT_HOST", "")
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
 MQTT_TOPIC = os.environ.get("MQTT_TOPIC", "zigbee2mqtt/#")
 MQTT_BASE = MQTT_TOPIC.split("/")[0]
+# Outdoor "virtual sensor" from Environment and Climate Change Canada (optional, no key needed).
+OUTDOOR_CITYPAGE = os.environ.get("OUTDOOR_CITYPAGE", "")      # city page id for live conditions, e.g. bc-74
+OUTDOOR_CLIMATE_ID = os.environ.get("OUTDOOR_CLIMATE_ID", "")  # climate station id for hourly history, e.g. 1108395
+OUTDOOR_NAME = os.environ.get("OUTDOOR_NAME", "Outdoor")
+OUTDOOR_POLL_SECONDS = int(os.environ.get("OUTDOOR_POLL_SECONDS", "900"))
+OUTDOOR_ID = "outdoor"  # device_id of the virtual sensor in the zigbee table
+GEOMET = "https://api.weather.gc.ca/collections"
 
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 API = "https://smartdevicemanagement.googleapis.com/v1"
@@ -417,6 +432,98 @@ def start_mqtt(store):
     return client
 
 
+# ---------- outdoor (ECCC) ----------
+# Stored as a virtual sensor in the zigbee table (device_id 'outdoor'), so the web UI and queries treat it
+# like a room sensor. Rows are keyed by the observation hour in UTC, so live and history rows dedupe.
+
+def outdoor_row(utc_dt, temp, hum, extra):
+    payload = {"temperature": temp, "humidity": hum} | extra
+    return (fmt_ts(utc_dt), OUTDOOR_ID, OUTDOOR_NAME, temp, hum, None, None,
+            json.dumps(payload, separators=(",", ":")))
+
+
+def fetch_outdoor_now():
+    """Latest hourly observation on the ECCC city page, as a row tuple (or None if it has no temperature)."""
+    r = requests.get(f"{GEOMET}/citypageweather-realtime/items/{OUTDOOR_CITYPAGE}",
+                     params={"f": "json", "lang": "en"}, timeout=30)
+    r.raise_for_status()
+    c = r.json().get("properties", {}).get("currentConditions") or {}
+    en = lambda d: (d or {}).get("en")
+    val = lambda k: en((c.get(k) or {}).get("value"))
+    temp, ts = val("temperature"), en(c.get("timestamp"))
+    if temp is None or not ts:
+        return None
+    return outdoor_row(datetime.fromisoformat(ts.replace("Z", "+00:00")), temp, val("relativeHumidity"),
+                       {"source": "eccc-citypage", "station": en((c.get("station") or {}).get("code")),
+                        "wind_kmh": en(((c.get("wind") or {}).get("speed") or {}).get("value")),
+                        "condition": en(c.get("condition"))})
+
+
+def fetch_outdoor_history(start, end):
+    """Hourly observations (UTC datetimes, start <= t < end) from the ECCC climate-hourly collection."""
+    # `datetime` filters on the station's local time, which shifts (UTC-8, later UTC-7): pad and filter on UTC_DATE.
+    q = {"CLIMATE_IDENTIFIER": OUTDOOR_CLIMATE_ID, "sortby": "UTC_DATE", "limit": 10000, "f": "json",
+         "properties": "UTC_DATE,TEMP,RELATIVE_HUMIDITY,WIND_SPEED,WEATHER_ENG_DESC"}
+    rows, t = [], start
+    while t < end:
+        chunk_end = min(t + timedelta(days=60), end)
+        q["datetime"] = f"{fmt_z(t - timedelta(days=1))}/{fmt_z(chunk_end + timedelta(days=1))}"
+        r = requests.get(f"{GEOMET}/climate-hourly/items", params=q, timeout=120)
+        r.raise_for_status()
+        for f in r.json().get("features", []):
+            p = f["properties"]
+            u = datetime.fromisoformat(p["UTC_DATE"]).replace(tzinfo=timezone.utc)
+            if t <= u < chunk_end and p.get("TEMP") is not None:
+                rows.append(outdoor_row(u, p["TEMP"], p.get("RELATIVE_HUMIDITY"),
+                                        {"source": "eccc-climate-hourly", "station": OUTDOOR_CLIMATE_ID,
+                                         "wind_kmh": p.get("WIND_SPEED"), "condition": p.get("WEATHER_ENG_DESC")}))
+        t = chunk_end
+    return rows
+
+
+def fmt_z(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def start_outdoor(store):
+    """Background thread: live observation every OUTDOOR_POLL_SECONDS; once a day, refill the last 60 days of
+    hourly history (catches anything missed while the logger was down; ECCC history lags about a day)."""
+    def loop():
+        next_history = 0.0
+        while True:
+            if OUTDOOR_CLIMATE_ID and time.time() >= next_history:
+                try:
+                    end = datetime.now(timezone.utc)
+                    added = store.insert_zigbee(fetch_outdoor_history(end - timedelta(days=60), end))
+                    log(f"outdoor history: {added} new hourly rows")
+                    next_history = time.time() + 86400
+                except Exception as e:
+                    log("outdoor history ERROR:", e)
+                    next_history = time.time() + 3600  # retry in an hour
+            if OUTDOOR_CITYPAGE:
+                try:
+                    row = fetch_outdoor_now()
+                    if row and store.insert_zigbee([row]):
+                        log(f"outdoor {row[0]}: {row[3]}°C {row[4]}%")
+                except Exception as e:
+                    log("outdoor ERROR:", e)
+            time.sleep(OUTDOOR_POLL_SECONDS)
+
+    threading.Thread(target=loop, name="outdoor", daemon=True).start()
+
+
+def cmd_import_outdoor():
+    """Backfill outdoor hourly history: import-outdoor START_DATE [END_DATE] (YYYY-MM-DD, UTC; END defaults to now)."""
+    if len(sys.argv) not in (3, 4) or not OUTDOOR_CLIMATE_ID:
+        sys.exit(f"usage: OUTDOOR_CLIMATE_ID=… python {sys.argv[0]} import-outdoor START_DATE [END_DATE]")
+    day = lambda s: datetime.fromisoformat(s).replace(tzinfo=timezone.utc)
+    start = day(sys.argv[2])
+    end = day(sys.argv[3]) if len(sys.argv) == 4 else datetime.now(timezone.utc)
+    rows = fetch_outdoor_history(start, end)
+    added = Store(DB_FILE).insert_zigbee(rows)
+    print(f"fetched {len(rows)} hourly outdoor rows, added {added} new rows to {DB_FILE}")
+
+
 def cmd_import_zigbee():
     """Load zigbee2mqtt JSONL history: DIR/<device folder>/*.jsonl with lines {ts, topic, payload}."""
     if len(sys.argv) != 3:
@@ -456,9 +563,12 @@ def cmd_run():
     future = start_subscriber(store) if SUBSCRIPTION else None
     if MQTT_HOST:
         start_mqtt(store)
+    if OUTDOOR_CITYPAGE or OUTDOOR_CLIMATE_ID:
+        start_outdoor(store)
     log(f"logging to {DB_FILE}; polling every {POLL_SECONDS}s"
         + ("" if future else " (events off — set NEST_PUBSUB_SUBSCRIPTION to enable)")
-        + ("" if MQTT_HOST else " (zigbee off — set MQTT_HOST to enable)"))
+        + ("" if MQTT_HOST else " (zigbee off — set MQTT_HOST to enable)")
+        + ("" if OUTDOOR_CITYPAGE or OUTDOOR_CLIMATE_ID else " (outdoor off — set OUTDOOR_CITYPAGE/OUTDOOR_CLIMATE_ID)"))
     try:
         while True:
             time.sleep(POLL_SECONDS)
@@ -475,7 +585,8 @@ def cmd_run():
 
 
 if __name__ == "__main__":
-    cmds = {"auth": cmd_auth, "devices": cmd_devices, "run": cmd_run, "import-zigbee": cmd_import_zigbee}
+    cmds = {"auth": cmd_auth, "devices": cmd_devices, "run": cmd_run, "import-zigbee": cmd_import_zigbee,
+            "import-outdoor": cmd_import_outdoor}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         sys.exit(__doc__)
     cmds[sys.argv[1]]()

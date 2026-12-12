@@ -47,6 +47,10 @@ services:
       - NEST_TOKEN_FILE=/data/nest_token.json
       - GOOGLE_APPLICATION_CREDENTIALS=/data/pubsub-key.json
       - MQTT_HOST=mochi-mqtt
+      # Outdoor virtual sensor from Environment Canada (no key): live Vancouver conditions (YVR) + hourly history
+      - OUTDOOR_CITYPAGE=bc-74
+      - OUTDOOR_CLIMATE_ID=1108395
+      - OUTDOOR_NAME=Outdoor (YVR)
     volumes:
       - ./data:/data
     restart: unless-stopped
